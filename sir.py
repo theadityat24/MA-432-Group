@@ -2,10 +2,10 @@ import numpy as np
 from math import comb
 import math
 
-# This is based on the paper's SIR example
+# Based on the SIR Markov chain in Yaesoubi & Cohen (2011), Section 4.2
 
 class SIR:
-    def __init__(self, mu_I, r, lambda_q, N, delta_t, scale=1):
+    def __init__(self, mu_I, r, lambda_q, N, delta_t):
         # parameter for rho in p_R
         self.mu_I = mu_I  
 
@@ -14,28 +14,27 @@ class SIR:
 
         # probability that a susceptible person becomes infected upon contact with an infectious individual.
         # assumed to be constant
-        self.r = r 
+        self.r = r
         self.N = N # total population
         self.delta_t = delta_t
-        self.scale = scale # doesn't do anything currently
 
         # state is (X_S, X_I), where X_S + X_I <= N
         self.state_space = []
-        for i in range(self.N+1):
-            for j in range(self.N-i+1):
-                self.state_space.append((i,j))
+        for s in range(self.N+1):
+            for i in range(self.N-s+1):
+                self.state_space.append((s,i))
         # row/column number of each state in the transition matrix
         self.index = {state: k for k, state in enumerate(self.state_space)}
 
     def beta(self, X_I):
         # probability that the next interaction of a random susceptible person is with an infectious person.
-        # assumed to be uniform 
+        # assumed to be uniform
         return (X_I)/self.N
 
     def q(self, X_I):
         # overall probability that a susceptible person becomes infected
         return 1-np.exp(-1*self.lambda_q*self.delta_t*self.beta(X_I)*self.r)
-    
+   
     def rho(self):
         # probability an infected person recovers by the next time step
         return 1 - np.exp(-1 * self.mu_I * self.delta_t)
@@ -46,7 +45,7 @@ class SIR:
             if i == 0:
                 return 1
             return 0
-        
+       
         q = self.q(X_I)
         if i >= 0 and i <= X_S:
             return comb(X_S, i) * q**i * (1-q)**(X_S - i)
@@ -54,6 +53,7 @@ class SIR:
 
     def p_R(self, r, X_S, X_I):
         # probability that r people become removed given X_S and X_I
+        # (here r is the number of recoveries, not the transmission probability self.r)
 
         if X_I == 0:
             if r == 0:
@@ -89,7 +89,7 @@ class SIR:
         c_I = rng.binomial(X_S, self.q(X_I))
         c_R = rng.binomial(X_I, self.rho())
         return X_S - c_I, X_I + c_I - c_R
-    
+   
 
 # -----Analysis--------
 def distribution_over_time(model, P, start, T):
@@ -105,6 +105,7 @@ def distribution_over_time(model, P, start, T):
     for t in range(T + 1):
         pmf_I = np.bincount(I_of, weights=pi, minlength=model.N + 1)
         mean.append(float(I_of @ pi))
+        # 95th percentile: the first value of X_I where the cumulative probability reaches 0.95
         q95.append(int(np.searchsorted(np.cumsum(pmf_I), 0.95)))
         p_over.append(float(pmf_I[0]))
         if t < T:
@@ -140,6 +141,7 @@ def slowest_decay(model, P):
 
 
 def simulate(model, start, rng, T=1000):
+    # run one random outbreak day by day until nobody is infected (or T days pass)
     s, i, t, peak = start[0], start[1], 0, start[1]
     while i > 0 and t < T:
         s, i = model.step(s, i, rng)
@@ -148,8 +150,10 @@ def simulate(model, start, rng, T=1000):
     return model.N - s, t, peak     # total ever infected, duration, peak
 
 
-# =================run the paper's scenarios
+# =================run our two COVID scenarios (baseline and distancing)
 def run_scenario(name, lambda_q, N=100, I0=1, runs=20000, T=120, T_end=400, seed=1):
+    # rho = 1 - exp(-log(1.25)) = 0.2, so people are sick 1/rho = 5 days on average;
+    # with r = 0.05 and lambda = 10 (baseline), R0 = lambda * r / rho = 2.5
     model = SIR(mu_I=math.log(1.25), r=0.05, lambda_q=lambda_q, N=N, delta_t=1.0)
     start = (N - I0, I0)
     P = model.p_matrix()
@@ -193,14 +197,25 @@ if __name__ == "__main__":
         import matplotlib.pyplot as plt
     except ImportError:
         raise SystemExit
+    colors = ["tab:blue", "tab:orange"]
     fig, ax = plt.subplots(1, 2, figsize=(12, 4.5))
-    for k, (res, c) in enumerate(zip(results, ["tab:blue", "tab:gray"])):
-        ax[0].bar(np.arange(101) + 0.4 * k, res["dist"], width=0.4, color=c,
-                  label=f"{res['name']} (R0 = {res['R0']:.2f})")
-        t = np.arange(len(res["mean"]))
-        ax[1].plot(t, res["mean"], color=c, lw=2, label=f"E[X_I(t)], {res['name']}")
-    ax[0].set_ylim(0, None)
-    ax[0].set_xlabel("total ever infected"); ax[0].set_ylabel("probability"); ax[0].legend()
+    for k in range(len(results)):
+        res = results[k]
+        c = colors[k]
+        label = res["name"] + " (R0 = " + str(round(res["R0"], 2)) + ")"
+
+        # left: final size distribution, dots on a log scale so both scenarios are visible
+        sizes = np.arange(len(res["dist"]))
+        keep = res["dist"] > 1e-6          # skip sizes with essentially zero probability
+        ax[0].plot(sizes[keep], res["dist"][keep], "o-", ms=3, lw=1, color=c, label=label)
+
+        # right: average number infectious, plus the 95th percentile (dashed)
+        days = np.arange(len(res["mean"]))
+        ax[1].plot(days, res["mean"], color=c, lw=2, label="average, " + res["name"])
+        ax[1].plot(days, res["q95"], color=c, lw=1.5, ls="--", label="95th percentile, " + res["name"])
+
+    ax[0].set_yscale("log"); ax[0].set_ylim(1e-6, 1)
+    ax[0].set_xlabel("total number ever infected"); ax[0].set_ylabel("probability (log scale)"); ax[0].legend()
     ax[1].set_xlim(0, 80); ax[1].set_xlabel("day"); ax[1].set_ylabel("number infectious"); ax[1].legend()
     fig.tight_layout(); fig.savefig("sir_results.png", dpi=130)
     print("\nSaved sir_results.png")
